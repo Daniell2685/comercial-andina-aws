@@ -1,0 +1,413 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Comercial Andina S.A.C. - Procesamiento de pedidos bajo demanda
+
+Parameters:
+  DBPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+    Description: Clave del administrador de RDS (no se guarda en la plantilla)
+  CrearNatGateway:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'false'
+    Description: Usar true en AWS real. MiniStack 1.6.4 no soporta NAT Gateway en CloudFormation
+  CrearEC2:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'false'
+    Description: Usar true en AWS real. MiniStack 1.6.4 no soporta EC2 Instance en CloudFormation
+  AmiId:
+    Type: String
+    Default: ami-0c02fb55956c7d316
+    Description: En AWS real, indicar una AMI vigente de la region
+
+Conditions:
+  ConEC2: !Equals [!Ref CrearEC2, 'true']
+  ConNat: !Equals [!Ref CrearNatGateway, 'true']
+
+Resources:
+  # ---------- RED ----------
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: andina-vpc}]
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{Key: Name, Value: andina-igw}]
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: us-east-1a
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: andina-publica-a}]
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: us-east-1b
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: andina-publica-b}]
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.11.0/24
+      AvailabilityZone: us-east-1a
+      Tags: [{Key: Name, Value: andina-privada-a}]
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.12.0/24
+      AvailabilityZone: us-east-1b
+      Tags: [{Key: Name, Value: andina-privada-b}]
+  NatEIP:
+    Condition: ConNat
+    Type: AWS::EC2::EIP
+    DependsOn: GatewayAttachment
+    Properties:
+      Domain: vpc
+  NatGateway:
+    Condition: ConNat
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEIP.AllocationId
+      SubnetId: !Ref PublicSubnetA
+      Tags: [{Key: Name, Value: andina-nat}]
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags: [{Key: Name, Value: andina-rt-publica}]
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags: [{Key: Name, Value: andina-rt-privada}]
+  PrivateRoute:
+    Condition: ConNat
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+  PublicAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicSubnetA, RouteTableId: !Ref PublicRouteTable}
+  PublicAssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicSubnetB, RouteTableId: !Ref PublicRouteTable}
+  PrivateAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PrivateSubnetA, RouteTableId: !Ref PrivateRouteTable}
+  PrivateAssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PrivateSubnetB, RouteTableId: !Ref PrivateRouteTable}
+
+  LambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Lambda de pedidos, sin entrada
+      VpcId: !Ref VPC
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0}
+        - {IpProtocol: tcp, FromPort: 5432, ToPort: 5432, CidrIp: 10.0.0.0/16}
+  DBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: PostgreSQL solo desde Lambda
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref LambdaSecurityGroup
+
+  # ---------- EC2 (administracion, no procesa pedidos) ----------
+  AdminSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: EC2 de administracion, sin puertos de entrada
+      VpcId: !Ref VPC
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0}
+  AdminInstance:
+    Condition: ConEC2
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: t3.micro
+      SubnetId: !Ref PrivateSubnetA
+      SecurityGroupIds: [!GetAtt AdminSecurityGroup.GroupId]
+      Tags: [{Key: Name, Value: andina-admin}]
+
+  # ---------- BASE DE DATOS ----------
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Subredes privadas para RDS
+      SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: andina-db
+      Engine: postgres
+      DBInstanceClass: db.t3.micro
+      AllocatedStorage: '20'
+      DBName: comercial
+      MasterUsername: andina_admin
+      MasterUserPassword: !Ref DBPassword
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      VPCSecurityGroups: [!GetAtt DBSecurityGroup.GroupId]
+      PubliclyAccessible: false
+      StorageEncrypted: true
+      BackupRetentionPeriod: 7
+
+  # ---------- ALMACENAMIENTO Y NOTIFICACION ----------
+  Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub andina-pedidos-${AWS::AccountId}
+      VersioningConfiguration: {Status: Enabled}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      CorsConfiguration:
+        CorsRules:
+          - AllowedOrigins: ['https://www.comercialandina.example']
+            AllowedMethods: [GET, PUT]
+            AllowedHeaders: [Content-Type]
+            MaxAge: 3000
+      LifecycleConfiguration:
+        Rules:
+          - Id: limpiar-versiones-antiguas
+            Status: Enabled
+            NoncurrentVersionExpiration: {NoncurrentDays: 90}
+  NotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: andina-notificaciones-pedidos
+
+  # ---------- SEGURIDAD ----------
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: andina-lambda-pedidos-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: minimo-privilegio-pedidos
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt LogGroup.Arn
+              - Sid: GuardarPedidos
+                Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub ${Bucket.Arn}/pedidos/*
+              - Sid: Notificar
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref NotificationTopic
+              # AWS exige Resource "*" para las interfaces de red de una Lambda en VPC
+              - Sid: InterfacesDeRed
+                Effect: Allow
+                Action:
+                  - ec2:CreateNetworkInterface
+                  - ec2:DescribeNetworkInterfaces
+                  - ec2:DeleteNetworkInterface
+                Resource: '*'
+
+  # ---------- PROCESAMIENTO ----------
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/andina-procesar-pedido
+      RetentionInDays: 14
+  OrderFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: [LogGroup, PrivateAssocA, PrivateAssocB]
+    Properties:
+      FunctionName: andina-procesar-pedido
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !GetAtt LambdaRole.Arn
+      Timeout: 30
+      MemorySize: 128
+      VpcConfig:
+        SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+        SecurityGroupIds: [!GetAtt LambdaSecurityGroup.GroupId]
+      Environment:
+        Variables:
+          BUCKET: !Ref Bucket
+          TOPIC_ARN: !Ref NotificationTopic
+          DB_HOST: !GetAtt Database.Endpoint.Address
+      Code:
+        ZipFile: |
+          import json, os, uuid
+          from datetime import datetime, timezone
+          import boto3
+
+          s3 = boto3.client("s3")
+          sns = boto3.client("sns")
+
+          def responder(codigo, cuerpo):
+              return {"statusCode": codigo,
+                      "headers": {"Content-Type": "application/json"},
+                      "body": json.dumps(cuerpo)}
+
+          def validar(p):
+              errores = []
+              if not isinstance(p, dict):
+                  return ["el pedido debe ser un objeto JSON"]
+              for campo in ("cliente", "producto"):
+                  if not isinstance(p.get(campo), str) or not p[campo].strip():
+                      errores.append(campo + " es obligatorio")
+              c = p.get("cantidad")
+              if type(c) is not int or c <= 0:
+                  errores.append("cantidad debe ser un entero mayor que 0")
+              precio = p.get("precio_unitario")
+              if type(precio) not in (int, float) or precio <= 0:
+                  errores.append("precio_unitario debe ser mayor que 0")
+              return errores
+
+          def lambda_handler(event, context):
+              print("EVENTO RECIBIDO:", json.dumps(event.get("body", event)))
+              try:
+                  if "body" in event:
+                      pedido = json.loads(event["body"] or "{}")
+                  else:
+                      pedido = event
+              except ValueError:
+                  print("ERROR: JSON invalido")
+                  return responder(400, {"mensaje": "JSON invalido"})
+
+              errores = validar(pedido)
+              if errores:
+                  print("PEDIDO RECHAZADO:", errores)
+                  return responder(400, {"mensaje": "Pedido rechazado", "errores": errores})
+
+              registro = {
+                  "pedido_id": "PED-" + uuid.uuid4().hex[:8].upper(),
+                  "cliente": pedido["cliente"].strip(),
+                  "producto": pedido["producto"].strip(),
+                  "cantidad": pedido["cantidad"],
+                  "total": round(pedido["cantidad"] * pedido["precio_unitario"], 2),
+                  "fecha": datetime.now(timezone.utc).isoformat(),
+              }
+              print("PEDIDO VALIDADO:", json.dumps(registro))
+
+              clave = "pedidos/" + registro["pedido_id"] + ".json"
+              s3.put_object(Bucket=os.environ["BUCKET"], Key=clave,
+                            Body=json.dumps(registro), ContentType="application/json")
+              print("PEDIDO REGISTRADO EN S3:", clave)
+
+              envio = sns.publish(TopicArn=os.environ["TOPIC_ARN"],
+                                  Subject="Nuevo pedido " + registro["pedido_id"],
+                                  Message=json.dumps(registro))
+              print("NOTIFICACION ENVIADA:", envio["MessageId"])
+              return responder(201, {"mensaje": "Pedido procesado", "pedido": registro,
+                                     "archivo": clave})
+
+  # ---------- API ----------
+  Api:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: andina-api
+      EndpointConfiguration: {Types: [REGIONAL]}
+  PedidosResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref Api
+      ParentId: !GetAtt Api.RootResourceId
+      PathPart: pedidos
+  PostPedido:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref Api
+      ResourceId: !Ref PedidosResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      ApiKeyRequired: true
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${OrderFunction.Arn}/invocations
+  Deployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn: PostPedido
+    Properties:
+      RestApiId: !Ref Api
+  Stage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      RestApiId: !Ref Api
+      DeploymentId: !Ref Deployment
+      StageName: prod
+  ApiKey:
+    Type: AWS::ApiGateway::ApiKey
+    Properties:
+      Name: andina-key
+      Enabled: true
+  UsagePlan:
+    Type: AWS::ApiGateway::UsagePlan
+    DependsOn: Stage
+    Properties:
+      UsagePlanName: andina-plan
+      ApiStages: [{ApiId: !Ref Api, Stage: prod}]
+      Throttle: {RateLimit: 10, BurstLimit: 20}
+  UsagePlanKey:
+    Type: AWS::ApiGateway::UsagePlanKey
+    Properties:
+      KeyId: !Ref ApiKey
+      KeyType: API_KEY
+      UsagePlanId: !Ref UsagePlan
+  LambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref OrderFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/prod/POST/pedidos
+
+Outputs:
+  ApiId: {Value: !Ref Api}
+  ApiKeyId: {Value: !Ref ApiKey}
+  BucketName: {Value: !Ref Bucket}
+  TopicArn: {Value: !Ref NotificationTopic}
+  VpcId: {Value: !Ref VPC}
+  DBEndpoint: {Value: !GetAtt Database.Endpoint.Address}
